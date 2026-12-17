@@ -1,5 +1,61 @@
 #!/bin/bash
-set -e
+set -eE
+
+LOG="/tmp/discord_install.log"
+BUG_REPORT="/tmp/discord_bug_report.txt"
+: > "$LOG"
+
+exec > >(tee -a "$LOG") 2>&1
+
+LAST_CMD=""
+FAIL_LINE=""
+FAIL_CODE=""
+
+# --- AUTO BUG CATCHER ---
+on_error() {
+    FAIL_CODE=$?
+    FAIL_LINE=$1
+    trap - ERR
+    echo ""
+    echo "=========================================="
+    echo "  ✗ FAILED AT LINE $FAIL_LINE"
+    echo "  Command: $LAST_CMD"
+    echo "  Exit code: $FAIL_CODE"
+    echo "=========================================="
+
+    {
+        echo "=== DISCORD INSTALLER BUG REPORT ==="
+        echo "Date: $(date)"
+        echo "macOS: $(sw_vers -productVersion 2>/dev/null || uname -a)"
+        echo "Arch: $(uname -m)"
+        echo "Shell: $SHELL"
+        echo "Failed line: $FAIL_LINE"
+        echo "Failed command: $LAST_CMD"
+        echo "Exit code: $FAIL_CODE"
+        echo ""
+        echo "=== LAST 40 LINES OF INSTALLER LOG ==="
+        tail -40 "$LOG" 2>/dev/null || true
+        echo ""
+        echo "=== /tmp/discord.log ==="
+        tail -40 /tmp/discord.log 2>/dev/null || echo "(no /tmp/discord.log)"
+        echo ""
+        echo "=== SYSTEM POLICY / BLOCK CHECKS ==="
+        ls -la /tmp/.d.dmg /tmp/.d.mnt /tmp/.d.stage 2>/dev/null || true
+        [ -f /tmp/.d.dmg ] && { echo "DMG head:"; head -c 300 /tmp/.d.dmg 2>/dev/null; echo ""; } || true
+        echo "=== END REPORT ==="
+    } > "$BUG_REPORT"
+
+    cat "$BUG_REPORT"
+    pbcopy < "$BUG_REPORT" 2>/dev/null || true
+
+    echo ""
+    echo "Bug report saved: $BUG_REPORT"
+    echo "Copied to clipboard (Cmd+V to paste)."
+    exit "$FAIL_CODE"
+}
+
+trap 'LAST_CMD=$BASH_COMMAND' DEBUG
+trap 'on_error $LINENO' ERR
 
 echo "=========================================="
 echo "  Discord Mac Installer (Max / d.app)"
@@ -19,7 +75,7 @@ hdiutil detach "$MNT" -quiet 2>/dev/null || true
 rm -rf "$FINAL" "$DMG" "$MNT" "$STAGE" 2>/dev/null || true
 mkdir -p "$INSTALL" "$MNT" "$STAGE"
 
-# --- 1. FIND OR DOWNLOAD REAL DMG (ROBLOX-STYLE MULTI-FALLBACK) ---
+# --- 1. FIND OR DOWNLOAD REAL DMG ---
 FOUND=""
 for local in "${1:-}" "$HOME/Downloads/Discord.dmg" "$HOME/Downloads/discord.dmg" "$HOME/Desktop/Discord.dmg" "/tmp/Discord.dmg"; do
     [ -n "$local" ] && [ -f "$local" ] || continue
@@ -64,24 +120,25 @@ if [ -z "$FOUND" ]; then
 fi
 
 if [ -z "$FOUND" ]; then
-    echo "ERROR: All Discord CDNs blocked on this Mac."
-    echo "Fix: Download Discord.dmg on phone/hotspot, AirDrop to ~/Downloads/Discord.dmg, then rerun."
-    exit 1
+    echo "ERROR: All Discord CDNs blocked on this Mac." >&2
+    false
 fi
 
 # --- 2. MOUNT & STAGE ---
 echo "[2/4] Mounting..."
 if ! hdiutil attach "$DMG" -mountpoint "$MNT" -nobrowse -quiet; then
-    echo "ERROR: Bad DMG"; rm -f "$DMG"; exit 1
+    echo "ERROR: Bad DMG" >&2
+    rm -f "$DMG"
+    false
 fi
-[ -d "$MNT/Discord.app" ] || { hdiutil detach "$MNT" -quiet; echo "ERROR: No Discord.app"; exit 1; }
+[ -d "$MNT/Discord.app" ] || { hdiutil detach "$MNT" -quiet; echo "ERROR: No Discord.app" >&2; false; }
 
 APP="$STAGE/Discord.app"
 ditto "$MNT/Discord.app" "$APP"
 hdiutil detach "$MNT" -quiet
 rm -f "$DMG"
 
-# --- 3. PATCH (ROBLOX STYLE + ELECTRON HELPERS) ---
+# --- 3. PATCH ---
 echo "[3/4] Patching..."
 for h in "$APP/Contents/Frameworks/"*.app; do
     [ -d "$h" ] && codesign --remove-signature "$h" 2>/dev/null || true
@@ -91,10 +148,8 @@ codesign --remove-signature "$APP" 2>/dev/null || true
 MACOS="$APP/Contents/MacOS"
 PLIST="$APP/Contents/Info.plist"
 
-# Rename main binary
 [ -f "$MACOS/Discord" ] && mv "$MACOS/Discord" "$MACOS/d"
 
-# Replace Squirrel updater stub
 if [ -f "$MACOS/Squirrel" ]; then
     rm -f "$MACOS/Squirrel"
     cat > "$MACOS/Squirrel" << 'EOS'
@@ -105,7 +160,6 @@ EOS
     chmod +x "$MACOS/Squirrel"
 fi
 
-# Scrub Electron helper apps & binaries
 for h in "$APP/Contents/Frameworks/"*.app; do
     [ -d "$h" ] || continue
     hm="$h/Contents/MacOS"
@@ -133,7 +187,6 @@ for h in "$APP/Contents/Frameworks/"*.app; do
     [ "$hn" != "$nhn" ] && mv "$h" "$(dirname "$h")/$nhn" || true
 done
 
-# Random main Bundle ID
 BID="leo.$(LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c6).$(LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c3)"
 defaults write "$PLIST" CFBundleExecutable -string "d"
 defaults write "$PLIST" CFBundleIdentifier -string "$BID"
@@ -141,10 +194,11 @@ defaults write "$PLIST" CFBundleName -string "d"
 defaults write "$PLIST" CFBundleDisplayName -string "d"
 chmod +x "$MACOS/d"
 
-# Re-sign ad-hoc
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
+if ! codesign --force --deep --sign - "$APP" 2>/dev/null; then
+    codesign --force --sign - "$APP" 2>/dev/null || true
+fi
 
-# --- 4. INSTALL & LAUNCH DIRECT (ROBLOX STYLE) ---
+# --- 4. INSTALL & LAUNCH ---
 echo "[4/4] Installing & launching..."
 rm -rf "$FINAL"
 mv "$APP" "$FINAL"
@@ -166,6 +220,7 @@ chmod +x "$INSTALL/D updater.command"
 nohup "$FINAL/Contents/MacOS/d" > /tmp/discord.log 2>&1 &
 disown
 
+sleep 2
 echo "=========================================="
 echo "  Installed: $FINAL"
 echo "  Launched directly (Logs: /tmp/discord.log)"
